@@ -1,0 +1,7 @@
+config.json
+start_all.sh
+__pycache__/
+*.pyc
+*.log
+*.zip
+.DS_Store

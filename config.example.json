@@ -1,0 +1,7 @@
+{
+  "comfy_dir": "",
+  "civitai_api_key": "",
+  "ollama_url": "http://127.0.0.1:11434",
+  "port": 8765,
+  "guide_file": ""
+}
