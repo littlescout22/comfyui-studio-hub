@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import struct
 import sys
 import threading
@@ -767,6 +768,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
     <input type="search" id="q" placeholder="Поиск по имени, описанию или тегам (/)..." oninput="render()">
     <button class="pill" onclick="rescanServer()" title="Пересканировать папку ComfyUI">Обновить</button>
+    <a href="http://127.0.0.1:8188" target="_blank" class="status-dot" id="hdr-comfy-status" style="text-decoration:none" title="Открыть ComfyUI">ComfyUI: ...</a>
+    <span class="status-dot" id="hdr-llm-status">LLM: ...</span>
   </div>
   <div class="filters" id="filters"></div>
 </header>
@@ -843,6 +846,27 @@ function copyText(txt, btn) {
 }
 function getCustomModes() { return [...(DATA.custom_modes || []), ...browserModes]; }
 
+async function checkServices() {
+  const cEl = document.getElementById('hdr-comfy-status');
+  const lEl = document.getElementById('hdr-llm-status');
+  try {
+    const r = await fetch('/api/status');
+    if (r.ok) {
+      const s = await r.json();
+      if (cEl) {
+        cEl.textContent = s.comfy ? 'ComfyUI онлайн' : 'ComfyUI выкл';
+        cEl.style.borderColor = s.comfy ? 'var(--ok)' : 'var(--border)';
+        cEl.style.color = s.comfy ? 'var(--ok)' : 'var(--muted)';
+      }
+      if (lEl) {
+        lEl.textContent = s.llm ? 'LLM онлайн' : 'LLM выкл';
+        lEl.style.borderColor = s.llm ? 'var(--ok)' : 'var(--err)';
+        lEl.style.color = s.llm ? 'var(--ok)' : 'var(--err)';
+      }
+    }
+  } catch (e) {}
+}
+
 async function loadInitial() {
   const [dRes, cRes] = await Promise.all([fetch('/api/data'), fetch('/api/config')]);
   DATA = await dRes.json();
@@ -851,6 +875,8 @@ async function loadInitial() {
   document.getElementById('mc').textContent = DATA.models.length;
   renderFilters();
   render();
+  checkServices();
+  setInterval(checkServices, 15000);
 }
 
 async function rescanServer() {
@@ -860,6 +886,7 @@ async function rescanServer() {
   document.getElementById('mc').textContent = DATA.models.length;
   renderFilters();
   render();
+  checkServices();
 }
 
 async function loadGallery() {
@@ -1142,9 +1169,8 @@ function removeBrowserMode(e, id) {
 }
 
 async function checkOllama() {
-  const dot = document.getElementById('ollama-status');
+  const lEl = document.getElementById('hdr-llm-status');
   const sel = document.getElementById('llm-model-select');
-  if (!dot) return;
   try {
     const r = await fetch((CFG.ollama_url || 'http://127.0.0.1:11434') + '/api/tags');
     if (r.ok) {
@@ -1154,11 +1180,11 @@ async function checkOllama() {
         if (!installed.includes(activeLlmModel)) activeLlmModel = installed[0];
         sel.innerHTML = installed.map(n => `<option value="${esc(n)}" ${n===activeLlmModel?'selected':''}>${esc(n)}</option>`).join('');
       }
-      dot.textContent = 'Ollama онлайн'; dot.style.borderColor = 'var(--ok)'; dot.style.color = 'var(--ok)';
+      if (lEl) { lEl.textContent = 'LLM онлайн'; lEl.style.borderColor = 'var(--ok)'; lEl.style.color = 'var(--ok)'; }
       return;
     }
   } catch (e) {}
-  dot.textContent = 'Ollama не запущена'; dot.style.borderColor = 'var(--err)'; dot.style.color = 'var(--err)';
+  if (lEl) { lEl.textContent = 'LLM выкл'; lEl.style.borderColor = 'var(--err)'; lEl.style.color = 'var(--err)'; }
 }
 
 function cleanDanbooru(raw) {
@@ -1336,7 +1362,7 @@ function render() {
     out.className = '';
     out.innerHTML = `<div class="studio">
       <div class="panel">
-        <div class="panel-title"><span>1. Параметры и идея</span><div style="display:flex;gap:8px;align-items:center"><select id="llm-model-select" style="padding:4px 8px;font-size:12px" onchange="activeLlmModel=this.value"><option value="${esc(activeLlmModel)}">${esc(activeLlmModel)}</option></select><span class="status-dot" id="ollama-status">Проверка...</span></div></div>
+        <div class="panel-title"><span>1. Параметры и идея</span><select id="llm-model-select" style="padding:4px 8px;font-size:12px" onchange="activeLlmModel=this.value"><option value="${esc(activeLlmModel)}">${esc(activeLlmModel)}</option></select></div>
         <div class="mode-grid">
           <button class="mode-btn ${genMode==='anima_nd'?'active':''}" onclick="setGenMode('anima_nd')"><strong>Anima (Описательный)</strong><span>100–150 слов</span></button>
           <button class="mode-btn ${genMode==='danbooru'?'active':''}" onclick="setGenMode('danbooru')"><strong>Illustrious / Danbooru</strong><span>Теги через запятую</span></button>
@@ -1413,6 +1439,19 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(200, scan_data(load_config()))
         elif parsed.path == "/api/config":
             self._send_json(200, load_config())
+        elif parsed.path == "/api/status":
+            def port_up(host, port):
+                try:
+                    with socket.create_connection((host, port), timeout=0.3):
+                        return True
+                except Exception:
+                    return False
+            cfg = load_config()
+            op = urllib.parse.urlparse(cfg.get("ollama_url") or "http://127.0.0.1:11434")
+            self._send_json(200, {
+                "comfy": port_up("127.0.0.1", 8188),
+                "llm": port_up(op.hostname or "127.0.0.1", op.port or 11434),
+            })
         elif parsed.path == "/api/civitai/status":
             with DOWNLOAD_LOCK:
                 self._send_json(200, dict(DOWNLOAD_STATE))
