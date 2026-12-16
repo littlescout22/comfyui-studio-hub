@@ -812,6 +812,8 @@ let GAL = {items: [], total: 0, dates: ['Все'], models: ['Все']};
 let galScope = 'recent';
 let galDate = 'Все';
 let galModel = 'Все';
+let COMFY_ACTIVE = { model: '', family: '', loras: [] };
+let manualModePicked = false;
 
 const NEG_DEFAULTS = {
   danbooru: 'worst quality, low quality, score_1, score_2, score_3, bad anatomy, bad hands, extra fingers, missing fingers, deformed, blurry, watermark, signature, jpeg artifacts',
@@ -862,6 +864,16 @@ async function checkServices() {
         lEl.textContent = s.llm ? 'LLM онлайн' : 'LLM выкл';
         lEl.style.borderColor = s.llm ? 'var(--ok)' : 'var(--err)';
         lEl.style.color = s.llm ? 'var(--ok)' : 'var(--err)';
+      }
+      if (s.active_model) {
+        COMFY_ACTIVE = { model: s.active_model, family: s.active_family || '', loras: s.active_loras || [] };
+        if (!manualModePicked) {
+          if (COMFY_ACTIVE.family === 'Krea 2') genMode = 'krea2';
+          else if (COMFY_ACTIVE.family === 'Anima') genMode = 'anima_nd';
+          else if (COMFY_ACTIVE.family === 'Illustrious' || COMFY_ACTIVE.family === 'Pony') genMode = 'danbooru';
+        }
+        const badgeEl = document.getElementById('comfy-active-badge');
+        if (badgeEl) badgeEl.innerHTML = `В ComfyUI: <span class="badge ${modelBadgeCls(COMFY_ACTIVE.family)}">${esc(COMFY_ACTIVE.family || 'Модель')}</span> <b>${esc(COMFY_ACTIVE.model)}</b>`;
       }
     }
   } catch (e) {}
@@ -1110,7 +1122,7 @@ function sendToGen(idx) {
   setTab('gen');
 }
 
-function setGenMode(m) { genMode = m; render(); checkOllama(); }
+function setGenMode(m) { manualModePicked = true; genMode = m; render(); checkOllama(); }
 function filterGenLoras() {
   const q = (document.getElementById('gen-lora-q').value || '').trim().toLowerCase();
   const listEl = document.getElementById('gen-lora-list');
@@ -1123,6 +1135,14 @@ function filterGenLoras() {
 }
 function pickLora(idx) {
   if (!pickedLoras.includes(idx)) pickedLoras.push(idx);
+  const m = DATA.loras[idx].model;
+  if (!manualModePicked) {
+    if (m === 'Krea 2') genMode = 'krea2';
+    else if (m === 'Anima') genMode = 'anima_nd';
+    else if (m === 'Illustrious' || m === 'Pony') genMode = 'danbooru';
+    render(); checkOllama();
+    return;
+  }
   document.getElementById('gen-lora-q').value = '';
   document.getElementById('gen-lora-list').classList.remove('open');
   renderPickedLoras();
@@ -1220,7 +1240,9 @@ async function runLlmGen() {
   const msgs = [{ role: 'system', content: sys }];
   if (ex1u) msgs.push({ role: 'user', content: ex1u }, { role: 'assistant', content: ex1a });
   if (ex2u) msgs.push({ role: 'user', content: ex2u }, { role: 'assistant', content: ex2a });
-  msgs.push({ role: 'user', content: (loraContext ? 'Контекст LoRA: ' + loraContext + ' | ' : '') + 'Идея: ' + idea });
+  const modelCtx = COMFY_ACTIVE.model ? `Активная модель в ComfyUI: ${COMFY_ACTIVE.model} (${COMFY_ACTIVE.family})` : '';
+  const fullCtx = [modelCtx, loraContext ? ('Контекст LoRA: ' + loraContext) : ''].filter(Boolean).join(' | ');
+  msgs.push({ role: 'user', content: (fullCtx ? fullCtx + ' | ' : '') + 'Идея: ' + idea });
 
   btn.disabled = true; status.textContent = `Генерирую (${activeLlmModel})...`;
   try {
@@ -1363,6 +1385,7 @@ function render() {
     out.innerHTML = `<div class="studio">
       <div class="panel">
         <div class="panel-title"><span>1. Параметры и идея</span><select id="llm-model-select" style="padding:4px 8px;font-size:12px" onchange="activeLlmModel=this.value"><option value="${esc(activeLlmModel)}">${esc(activeLlmModel)}</option></select></div>
+        <div id="comfy-active-badge" style="font-size:12px;color:var(--text-2);margin:-6px 0 10px">${COMFY_ACTIVE.model ? `В ComfyUI: <span class="badge ${modelBadgeCls(COMFY_ACTIVE.family)}">${esc(COMFY_ACTIVE.family || 'Модель')}</span> <b>${esc(COMFY_ACTIVE.model)}</b>` : 'Модель в ComfyUI определится после первого запуска генерации'}</div>
         <div class="mode-grid">
           <button class="mode-btn ${genMode==='anima_nd'?'active':''}" onclick="setGenMode('anima_nd')"><strong>Anima (Описательный)</strong><span>100–150 слов</span></button>
           <button class="mode-btn ${genMode==='danbooru'?'active':''}" onclick="setGenMode('danbooru')"><strong>Illustrious / Danbooru</strong><span>Теги через запятую</span></button>
@@ -1448,9 +1471,38 @@ class StudioHandler(BaseHTTPRequestHandler):
                     return False
             cfg = load_config()
             op = urllib.parse.urlparse(cfg.get("ollama_url") or "http://127.0.0.1:11434")
+            comfy_ok = port_up("127.0.0.1", 8188)
+            active_model, active_family, active_loras = "", "", []
+            if comfy_ok:
+                try:
+                    hist = json.loads(urllib.request.urlopen("http://127.0.0.1:8188/history?max_items=1", timeout=0.6).read())
+                    if hist:
+                        graph = next(iter(hist.values()))["prompt"][2]
+                        for node in graph.values():
+                            ct = node.get("class_type", "")
+                            inp = node.get("inputs") or {}
+                            if ("CheckpointLoader" in ct or "UNet" in ct or "Unet" in ct) and not active_model:
+                                for mk in ("ckpt_name", "unet_name", "model_name"):
+                                    if isinstance(inp.get(mk), str) and inp[mk].strip():
+                                        raw_m = os.path.basename(inp[mk].strip())
+                                        active_family, _, active_model = infer_model_cat(raw_m, raw_m)
+                                        if active_family == "Другая":
+                                            active_family = normalize_base_model(raw_m) or ""
+                                        break
+                            if "Power Lora Loader" in ct:
+                                for lv in inp.values():
+                                    if isinstance(lv, dict) and lv.get("on") and lv.get("lora"):
+                                        active_loras.append(os.path.basename(lv["lora"]))
+                            elif "LoraLoader" in ct and isinstance(inp.get("lora_name"), str):
+                                active_loras.append(os.path.basename(inp["lora_name"]))
+                except Exception:
+                    pass
             self._send_json(200, {
-                "comfy": port_up("127.0.0.1", 8188),
+                "comfy": comfy_ok,
                 "llm": port_up(op.hostname or "127.0.0.1", op.port or 11434),
+                "active_model": active_model,
+                "active_family": active_family,
+                "active_loras": active_loras,
             })
         elif parsed.path == "/api/civitai/status":
             with DOWNLOAD_LOCK:
