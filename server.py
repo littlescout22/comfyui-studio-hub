@@ -785,8 +785,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div id="lb-info" style="font-size:12px;color:var(--text-2);display:flex;flex-direction:column;gap:4px"></div>
       <div style="font-size:12px;color:var(--text-2);margin-top:4px">Positive Prompt:</div>
       <div id="lb-pos" class="tags" style="max-height:220px;margin-top:0"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
         <button class="copy compact" onclick="copyText(document.getElementById('lb-pos').textContent, this)">Копировать Positive</button>
+        <select id="lb-vision-mode" style="padding:5px 8px;font-size:12px">
+          <option value="anima_nd">Для Anima</option>
+          <option value="danbooru">Для Illustrious (теги)</option>
+          <option value="krea2">Для Krea 2 (фото)</option>
+        </select>
         <button class="copy compact" id="lb-vision-btn" onclick="visionInspectCurrent()">Распознать через LLM</button>
       </div>
       <div style="font-size:12px;color:var(--text-2);margin-top:4px">Negative Prompt:</div>
@@ -956,14 +961,21 @@ async function visionInspectCurrent() {
     c.height = Math.round((img.naturalHeight || 512) * scale);
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
     const b64 = c.toDataURL('image/jpeg', 0.88).split(',')[1];
+    const vMode = (document.getElementById('lb-vision-mode') && document.getElementById('lb-vision-mode').value) || 'danbooru';
+    let vPrompt = 'Describe this image as a Stable Diffusion Danbooru prompt in English (start with "masterpiece, best quality, very aesthetic", then comma-separated tags: subject count, appearance, outfit, pose, expression, background, lighting, style). Output ONLY the tags.';
+    if (vMode === 'anima_nd') {
+      vPrompt = 'Describe this image as a detailed English prompt for Anima (90-130 words). Include camera angle/zoom, character appearance, clothing, pose, expression, lighting, environment, and style. Output ONLY the final English prompt.';
+    } else if (vMode === 'krea2') {
+      vPrompt = 'Describe this image as a photorealistic 35mm photography prompt for Krea 2 Turbo in English (3-4 sentences: subject, outfit, pose, expression, lighting, environment, lens, shallow depth of field). Output ONLY the final English prompt.';
+    }
     const payload = {
       model: activeLlmModel,
       stream: false,
       keep_alive: '60s',
-      options: { temperature: 0.4, num_predict: 200 },
+      options: { temperature: 0.4, num_predict: 240 },
       messages: [{
         role: 'user',
-        content: 'Describe this image as a Stable Diffusion prompt in English (Danbooru comma-separated tags: subject count, appearance, outfit, pose, expression, background, lighting, style). Output ONLY the tags.',
+        content: vPrompt,
         images: [b64]
       }]
     };
