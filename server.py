@@ -225,23 +225,37 @@ def extract_png_meta(filepath):
         m_seed = re.search(r"Seed:\s*(\d+)", p)
         if m_seed:
             res["seed"] = m_seed.group(1)
-        return res
+        if res["positive"] and res["positive"].lower() != "unknown":
+            return res
+        res = {"positive": "", "negative": "", "seed": ""}
 
     if "prompt" in chunks:
         try:
             graph = json.loads(chunks["prompt"])
-            texts = []
             for node in graph.values():
                 ct = node.get("class_type", "")
                 inp = node.get("inputs") or {}
-                if "CLIPTextEncode" in ct and isinstance(inp.get("text"), str) and inp["text"].strip():
-                    texts.append(inp["text"].strip())
-                if "KSampler" in ct and inp.get("seed") is not None and not res["seed"]:
-                    res["seed"] = str(inp["seed"])
-            if texts:
-                res["positive"] = texts[0]
-            if len(texts) > 1:
-                res["negative"] = texts[1]
+                if "KSampler" in ct:
+                    if not res["seed"] and inp.get("seed") is not None:
+                        res["seed"] = str(inp["seed"])
+                    for key in ("positive", "negative"):
+                        link = inp.get(key)
+                        if isinstance(link, list) and link and not res[key]:
+                            src = graph.get(str(link[0])) or {}
+                            txt = (src.get("inputs") or {}).get("text")
+                            if isinstance(txt, str) and txt.strip():
+                                res[key] = txt.strip()
+            if not res["positive"]:
+                texts = []
+                for node in graph.values():
+                    ct = node.get("class_type", "")
+                    inp = node.get("inputs") or {}
+                    if "CLIPTextEncode" in ct and isinstance(inp.get("text"), str) and inp["text"].strip():
+                        texts.append(inp["text"].strip())
+                if texts:
+                    res["positive"] = texts[0]
+                if len(texts) > 1 and not res["negative"]:
+                    res["negative"] = texts[1]
         except Exception:
             pass
     return res
