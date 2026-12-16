@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """ComfyUI Studio — portable local catalog, LLM prompt studio, and Civitai downloader."""
+import base64
 import html as html_mod
+import io
 import json
 import os
 import re
@@ -175,40 +177,41 @@ def parse_guide(guide_path):
     return guide_map
 
 
-def extract_png_meta(filepath):
-    res = {"positive": "", "negative": "", "seed": ""}
-    if not filepath.lower().endswith(".png") or not os.path.isfile(filepath):
+def extract_png_meta_bytes(raw_bytes):
+    res = {"positive": "", "negative": "", "seed": "", "steps": "", "cfg": "", "sampler": "", "model": "", "loras": [], "size": ""}
+    if not raw_bytes or raw_bytes[:8] != b"\x89PNG\r\n\x1a\n":
         return res
     chunks = {}
     try:
-        with open(filepath, "rb") as f:
-            if f.read(8) != b"\x89PNG\r\n\x1a\n":
-                return res
-            while True:
-                raw_len = f.read(4)
-                if len(raw_len) < 4:
-                    break
-                length = struct.unpack(">I", raw_len)[0]
-                ctype = f.read(4)
-                data = f.read(length)
-                f.read(4)
-                if ctype == b"tEXt" and b"\x00" in data:
-                    k, v = data.split(b"\x00", 1)
-                    chunks[k.decode("latin-1", "replace")] = v.decode("utf-8", "replace")
-                elif ctype == b"iTXt" and b"\x00" in data:
-                    k, rest = data.split(b"\x00", 1)
-                    if len(rest) >= 2:
-                        comp = rest[0]
-                        parts = rest[2:].split(b"\x00", 3)
-                        txt_b = parts[-1] if parts else b""
-                        if comp == 1:
-                            try:
-                                txt_b = zlib.decompress(txt_b)
-                            except Exception:
-                                txt_b = b""
-                        chunks[k.decode("latin-1", "replace")] = txt_b.decode("utf-8", "replace")
-                elif ctype == b"IEND":
-                    break
+        bio = io.BytesIO(raw_bytes[8:])
+        while True:
+            raw_len = bio.read(4)
+            if len(raw_len) < 4:
+                break
+            length = struct.unpack(">I", raw_len)[0]
+            ctype = bio.read(4)
+            data = bio.read(length)
+            bio.read(4)
+            if ctype == b"IHDR" and len(data) >= 8:
+                w, h = struct.unpack(">II", data[:8])
+                res["size"] = f"{w}×{h}"
+            elif ctype == b"tEXt" and b"\x00" in data:
+                k, v = data.split(b"\x00", 1)
+                chunks[k.decode("latin-1", "replace")] = v.decode("utf-8", "replace")
+            elif ctype == b"iTXt" and b"\x00" in data:
+                k, rest = data.split(b"\x00", 1)
+                if len(rest) >= 2:
+                    comp = rest[0]
+                    parts = rest[2:].split(b"\x00", 3)
+                    txt_b = parts[-1] if parts else b""
+                    if comp == 1:
+                        try:
+                            txt_b = zlib.decompress(txt_b)
+                        except Exception:
+                            txt_b = b""
+                    chunks[k.decode("latin-1", "replace")] = txt_b.decode("utf-8", "replace")
+            elif ctype == b"IEND":
+                break
     except Exception:
         return res
 
@@ -222,22 +225,51 @@ def extract_png_meta(filepath):
             res["negative"] = p[neg_idx + len("\nNegative prompt:"):end_neg].strip()
         else:
             res["positive"] = (p[:steps_idx] if steps_idx != -1 else p).strip()
-        m_seed = re.search(r"Seed:\s*(\d+)", p)
-        if m_seed:
-            res["seed"] = m_seed.group(1)
+        for rx, key in [
+            (r"Seed:\s*(\d+)", "seed"),
+            (r"Steps:\s*(\d+)", "steps"),
+            (r"CFG scale:\s*([\d.]+)", "cfg"),
+            (r"Sampler:\s*([^,\n]+)", "sampler"),
+            (r"Model:\s*([^,\n]+)", "model"),
+            (r"Size:\s*(\d+x\d+)", "size"),
+        ]:
+            m = re.search(rx, p)
+            if m and not res[key]:
+                res[key] = m.group(1).strip()
         if res["positive"] and res["positive"].lower() != "unknown":
             return res
-        res = {"positive": "", "negative": "", "seed": ""}
+        res = {"positive": "", "negative": "", "seed": "", "steps": "", "cfg": "", "sampler": "", "model": "", "loras": [], "size": res["size"]}
 
     if "prompt" in chunks:
         try:
             graph = json.loads(chunks["prompt"])
+            loras_found = []
             for node in graph.values():
                 ct = node.get("class_type", "")
                 inp = node.get("inputs") or {}
+                if ("CheckpointLoader" in ct or "UNet" in ct or "Unet" in ct) and not res["model"]:
+                    for mk in ("ckpt_name", "unet_name", "model_name"):
+                        if isinstance(inp.get(mk), str) and inp[mk].strip():
+                            res["model"] = os.path.basename(inp[mk].strip())
+                            break
+                if "LoraLoader" in ct and isinstance(inp.get("lora_name"), str):
+                    ln = os.path.basename(inp["lora_name"])
+                    st = inp.get("strength_model", "")
+                    loras_found.append(f"{ln} ({st})" if st != "" else ln)
+                if "Power Lora Loader" in ct:
+                    for lk, lv in inp.items():
+                        if isinstance(lv, dict) and lv.get("on") and lv.get("lora"):
+                            loras_found.append(f"{os.path.basename(lv['lora'])} ({lv.get('strength','')})")
                 if "KSampler" in ct:
                     if not res["seed"] and inp.get("seed") is not None:
                         res["seed"] = str(inp["seed"])
+                    if not res["steps"] and inp.get("steps") is not None:
+                        res["steps"] = str(inp["steps"])
+                    if not res["cfg"] and inp.get("cfg") is not None:
+                        res["cfg"] = str(inp["cfg"])
+                    if not res["sampler"] and inp.get("sampler_name"):
+                        sch = inp.get("scheduler", "")
+                        res["sampler"] = f"{inp['sampler_name']} / {sch}" if sch else str(inp["sampler_name"])
                     for key in ("positive", "negative"):
                         link = inp.get(key)
                         if isinstance(link, list) and link and not res[key]:
@@ -245,6 +277,7 @@ def extract_png_meta(filepath):
                             txt = (src.get("inputs") or {}).get("text")
                             if isinstance(txt, str) and txt.strip():
                                 res[key] = txt.strip()
+            res["loras"] = loras_found
             if not res["positive"]:
                 texts = []
                 for node in graph.values():
@@ -261,6 +294,16 @@ def extract_png_meta(filepath):
     return res
 
 
+def extract_png_meta(filepath):
+    if not filepath.lower().endswith(".png") or not os.path.isfile(filepath):
+        return {"positive": "", "negative": "", "seed": "", "steps": "", "cfg": "", "sampler": "", "model": "", "loras": [], "size": ""}
+    try:
+        with open(filepath, "rb") as f:
+            return extract_png_meta_bytes(f.read())
+    except Exception:
+        return {"positive": "", "negative": "", "seed": "", "steps": "", "cfg": "", "sampler": "", "model": "", "loras": [], "size": ""}
+
+
 def resolve_output_path(cfg, rel):
     comfy_dir = cfg.get("comfy_dir", "")
     if not comfy_dir or not rel:
@@ -272,7 +315,7 @@ def resolve_output_path(cfg, rel):
     return None
 
 
-def scan_gallery(cfg, scope="recent", date_f="Все", model_f="Все"):
+def scan_gallery(cfg, scope="recent", date_f="Все", model_f="Все", limit=180):
     comfy_dir = cfg.get("comfy_dir", "")
     out_root = os.path.join(comfy_dir, "output") if comfy_dir else ""
     if not out_root or not os.path.isdir(out_root):
@@ -280,6 +323,8 @@ def scan_gallery(cfg, scope="recent", date_f="Все", model_f="Все"):
 
     if scope == "favorites":
         scan_root = os.path.join(out_root, "Избранное")
+    elif scope == "forge":
+        scan_root = os.path.join(out_root, "Архив_Ранние", "Forge_и_Neo")
     elif scope == "archive":
         scan_root = os.path.join(out_root, "Архив_Ранние")
     else:
@@ -294,6 +339,8 @@ def scan_gallery(cfg, scope="recent", date_f="Все", model_f="Все"):
         rel_dir = os.path.relpath(root, out_root)
         if scope == "recent" and (rel_dir.startswith("Избранное") or rel_dir.startswith("Архив_Ранние")):
             continue
+        if scope == "archive" and "Forge_и_Neo" in rel_dir:
+            continue
         for f in files:
             if not f.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
                 continue
@@ -303,9 +350,12 @@ def scan_gallery(cfg, scope="recent", date_f="Все", model_f="Все"):
             m_d = re.search(r"(20\d{2}-\d{2}-\d{2})", rel)
             d_str = m_d.group(1) if m_d else datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
             parts = rel.split(os.sep)
-            m_str = parts[-2] if len(parts) >= 2 else "ComfyUI"
-            if re.match(r"^20\d{2}-\d{2}-\d{2}$", m_str):
-                m_str = "ComfyUI"
+            if "Forge_и_Neo" in parts:
+                m_str = "Forge Grids" if "Forge_Grids" in parts else "Forge / Neo"
+            else:
+                m_str = parts[-2] if len(parts) >= 2 else "ComfyUI"
+                if re.match(r"^20\d{2}-\d{2}-\d{2}$", m_str):
+                    m_str = "ComfyUI"
             dates_set.add(d_str)
             models_set.add(m_str)
             if (date_f == "Все" or date_f == d_str) and (model_f == "Все" or model_f == m_str):
@@ -320,7 +370,7 @@ def scan_gallery(cfg, scope="recent", date_f="Все", model_f="Все"):
 
     all_items.sort(key=lambda x: x["mtime"], reverse=True)
     return {
-        "items": all_items[:180],
+        "items": all_items[:limit],
         "total": len(all_items),
         "dates": ["Все"] + sorted(dates_set, reverse=True),
         "models": ["Все"] + sorted(models_set),
@@ -670,6 +720,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .tags { font-family: ui-monospace, monospace; font-size: 11.5px; background: var(--bg); padding: 8px 9px; border-radius: var(--r-sm); border: 1px solid var(--border); color: var(--text-2); word-break: break-word; max-height: 76px; overflow-y: auto; margin-top: auto; }
   .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
   button.copy { flex: 1; min-width: 70px; padding: 7px 10px; border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--surface-2); color: var(--text); cursor: pointer; font-size: 12px; font-weight: 600; }
+  button.copy.compact { flex: 0 0 auto; align-self: flex-start; padding: 6px 12px; }
   button.copy:hover { border-color: var(--border-hover); background: #252933; }
   button.copy.ok { background: #162c1c; border-color: var(--ok); color: #8be99c; }
   button.primary { padding: 9px 18px; border-radius: var(--r-sm); border: none; cursor: pointer; font-weight: 700; font-size: 13.5px; background: var(--accent); color: var(--accent-ink); }
@@ -726,14 +777,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <div class="lightbox" id="lb" onclick="if(event.target===this)this.classList.remove('open')">
   <div style="display:flex;gap:18px;max-width:94vw;max-height:92vh;align-items:stretch;flex-wrap:wrap;justify-content:center">
     <img id="lb-img" src="" alt="" style="max-width:68vw;max-height:90vh;object-fit:contain;border-radius:10px;border:1px solid var(--border)">
-    <div id="lb-meta" class="panel" style="width:360px;max-height:90vh;overflow-y:auto;display:none;flex-direction:column;gap:10px">
+    <div id="lb-meta" class="panel" style="width:400px;max-height:90vh;overflow-y:auto;display:none;flex-direction:column;gap:8px">
       <div class="panel-title"><span>Параметры генерации</span><button class="pill" onclick="document.getElementById('lb').classList.remove('open')">Закрыть</button></div>
-      <div style="font-size:12px;color:var(--text-2)">Positive Prompt:</div>
-      <div id="lb-pos" class="tags" style="max-height:260px"></div>
-      <button class="copy" onclick="copyText(document.getElementById('lb-pos').textContent, this)">Копировать Positive</button>
+      <div id="lb-info" style="font-size:12px;color:var(--text-2);display:flex;flex-direction:column;gap:4px"></div>
+      <div style="font-size:12px;color:var(--text-2);margin-top:4px">Positive Prompt:</div>
+      <div id="lb-pos" class="tags" style="max-height:220px;margin-top:0"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="copy compact" onclick="copyText(document.getElementById('lb-pos').textContent, this)">Копировать Positive</button>
+        <button class="copy compact" id="lb-vision-btn" onclick="visionInspectCurrent()">Распознать через LLM</button>
+      </div>
       <div style="font-size:12px;color:var(--text-2);margin-top:4px">Negative Prompt:</div>
-      <div id="lb-neg" class="tags" style="max-height:140px"></div>
-      <div id="lb-seed" style="font-size:12px;color:var(--muted)"></div>
+      <div id="lb-neg" class="tags" style="max-height:110px;margin-top:0"></div>
+      <button class="copy compact" onclick="copyText(document.getElementById('lb-neg').textContent, this)">Копировать Negative</button>
     </div>
   </div>
 </div>
@@ -748,6 +803,7 @@ let pickedLoras = [];
 let activeLlmModel = 'huihui_ai/gemma-4-abliterated:12b';
 let genHistory = JSON.parse(localStorage.getItem('comfy_llm_history') || '[]');
 let browserModes = JSON.parse(localStorage.getItem('comfy_llm_custom_modes') || '[]');
+let galLimit = 180;
 let civitaiPreview = null;
 let GAL = {items: [], total: 0, dates: ['Все'], models: ['Все']};
 let galScope = 'recent';
@@ -807,25 +863,94 @@ async function rescanServer() {
 }
 
 async function loadGallery() {
-  const r = await fetch(`/api/gallery?scope=${encodeURIComponent(galScope)}&date=${encodeURIComponent(galDate)}&model=${encodeURIComponent(galModel)}`);
+  const r = await fetch(`/api/gallery?scope=${encodeURIComponent(galScope)}&date=${encodeURIComponent(galDate)}&model=${encodeURIComponent(galModel)}&limit=${galLimit}`);
   GAL = await r.json();
   renderFilters();
   render();
+}
+
+function showMetaInLb(m) {
+  const infoEl = document.getElementById('lb-info');
+  const rows = [];
+  if (m.model) rows.push(`<div><b>Модель:</b> ${esc(m.model)}</div>`);
+  if (m.loras && m.loras.length) rows.push(`<div><b>LoRA:</b> ${esc(m.loras.join(', '))}</div>`);
+  const params = [m.steps ? `Steps: ${m.steps}` : '', m.cfg ? `CFG: ${m.cfg}` : '', m.sampler || '', m.size || '', m.seed ? `Seed: ${m.seed}` : ''].filter(Boolean);
+  if (params.length) rows.push(`<div><b>Настройки:</b> ${esc(params.join(' · '))}</div>`);
+  infoEl.innerHTML = rows.join('') || '<div style="color:var(--muted)">Метаданные не найдены (можно распознать через LLM)</div>';
+  document.getElementById('lb-pos').textContent = m.positive || '(промпт не найден — нажми «Распознать через LLM»)';
+  document.getElementById('lb-neg').textContent = m.negative || '—';
 }
 
 async function openGalleryMeta(url, rel) {
   document.getElementById('lb-img').src = url;
   const metaBox = document.getElementById('lb-meta');
   metaBox.style.display = 'flex';
+  document.getElementById('lb-info').innerHTML = '';
   document.getElementById('lb-pos').textContent = 'Чтение PNG...';
   document.getElementById('lb-neg').textContent = '';
-  document.getElementById('lb-seed').textContent = '';
   document.getElementById('lb').classList.add('open');
   const r = await fetch('/api/gallery/meta?rel=' + encodeURIComponent(rel));
-  const m = await r.json();
-  document.getElementById('lb-pos').textContent = m.positive || '(промпт не найден в PNG)';
-  document.getElementById('lb-neg').textContent = m.negative || '—';
-  document.getElementById('lb-seed').textContent = m.seed ? ('Seed: ' + m.seed) : '';
+  showMetaInLb(await r.json());
+}
+
+async function inspectExternalFile(input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const dataUrl = String(reader.result || '');
+    const b64 = dataUrl.split(',')[1] || '';
+    document.getElementById('lb-img').src = dataUrl;
+    document.getElementById('lb-meta').style.display = 'flex';
+    document.getElementById('lb-info').innerHTML = '';
+    document.getElementById('lb-pos').textContent = 'Чтение метаданных файла...';
+    document.getElementById('lb-neg').textContent = '';
+    document.getElementById('lb').classList.add('open');
+    const r = await fetch('/api/inspect_image', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({b64, name: f.name})});
+    showMetaInLb(await r.json());
+    input.value = '';
+  };
+  reader.readAsDataURL(f);
+}
+
+async function visionInspectCurrent() {
+  const img = document.getElementById('lb-img');
+  const btn = document.getElementById('lb-vision-btn');
+  const posEl = document.getElementById('lb-pos');
+  if (!img || !img.src) return;
+  btn.disabled = true;
+  btn.textContent = 'Анализ LLM...';
+  posEl.textContent = 'Отправляю картинку в локальную LLM (Gemma 4 Vision)...';
+  try {
+    const c = document.createElement('canvas');
+    const maxSide = 896;
+    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || 896, img.naturalHeight || 896));
+    c.width = Math.round((img.naturalWidth || 512) * scale);
+    c.height = Math.round((img.naturalHeight || 512) * scale);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const b64 = c.toDataURL('image/jpeg', 0.88).split(',')[1];
+    const payload = {
+      model: activeLlmModel,
+      stream: false,
+      keep_alive: '60s',
+      options: { temperature: 0.4, num_predict: 200 },
+      messages: [{
+        role: 'user',
+        content: 'Describe this image as a Stable Diffusion prompt in English (Danbooru comma-separated tags: subject count, appearance, outfit, pose, expression, background, lighting, style). Output ONLY the tags.',
+        images: [b64]
+      }]
+    };
+    if (/gemma-4|anima-sfw|qwen3|deepseek-r1|think/i.test(activeLlmModel)) payload.think = false;
+    const r = await fetch((CFG.ollama_url || 'http://127.0.0.1:11434') + '/api/chat', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+    const d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+    posEl.textContent = ((d.message && (d.message.content || d.message.thinking)) || '').trim();
+  } catch (e) {
+    posEl.textContent = 'Ошибка LLM Vision: ' + e.message + ' (проверь, что Ollama запущена)';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Распознать через LLM';
+  }
 }
 
 async function favGalleryItem(rel, btn) {
@@ -872,11 +997,13 @@ function renderFilters() {
       '<button class="pill" onclick="resetFilters()" style="margin-left:auto">Сбросить</button>';
   } else if (tab === 'gallery') {
     el.innerHTML =
-      [['recent', 'Свежие'], ['favorites', '★ Избранное'], ['archive', 'Архив']].map(([sc, lbl]) =>
-        `<button class="pill ${galScope===sc?'active':''}" onclick="galScope='${sc}';galDate='Все';galModel='Все';loadGallery()">${lbl}</button>`
+      [['recent', 'Свежие'], ['favorites', '★ Избранное'], ['forge', 'Forge и Neo'], ['archive', 'Архив ComfyUI']].map(([sc, lbl]) =>
+        `<button class="pill ${galScope===sc?'active':''}" onclick="galScope='${sc}';galDate='Все';galModel='Все';galLimit=180;loadGallery()">${lbl}</button>`
       ).join('') +
-      `<select style="padding:4px 8px;font-size:12px" onchange="galDate=this.value;loadGallery()">${(GAL.dates||['Все']).map(d=>`<option value="${esc(d)}" ${d===galDate?'selected':''}>Дата: ${esc(d)}</option>`).join('')}</select>` +
-      `<select style="padding:4px 8px;font-size:12px" onchange="galModel=this.value;loadGallery()">${(GAL.models||['Все']).map(m=>`<option value="${esc(m)}" ${m===galModel?'selected':''}>Папка: ${esc(m)}</option>`).join('')}</select>`;
+      `<select style="padding:4px 8px;font-size:12px" onchange="galDate=this.value;galLimit=180;loadGallery()">${(GAL.dates||['Все']).map(d=>`<option value="${esc(d)}" ${d===galDate?'selected':''}>Дата: ${esc(d)}</option>`).join('')}</select>` +
+      `<select style="padding:4px 8px;font-size:12px" onchange="galModel=this.value;galLimit=180;loadGallery()">${(GAL.models||['Все']).map(m=>`<option value="${esc(m)}" ${m===galModel?'selected':''}>Папка: ${esc(m)}</option>`).join('')}</select>` +
+      `<input type="file" id="ext-img-input" accept="image/*" style="display:none" onchange="inspectExternalFile(this)">` +
+      `<button class="pill" style="margin-left:auto;border-color:var(--accent);color:var(--accent)" onclick="document.getElementById('ext-img-input').click()">Разобрать чужую картинку</button>`;
   } else {
     el.innerHTML = '';
   }
@@ -1134,7 +1261,8 @@ function render() {
     }).join('');
   } else if (tab === 'gallery') {
     const list = (GAL.items || []).filter(x => !q || (x.name + ' ' + x.date + ' ' + x.model).toLowerCase().includes(q));
-    document.getElementById('count').textContent = `Показано: ${list.length} из ${GAL.total} (сортировка: новые сверху)`;
+    document.getElementById('count').innerHTML = `Показано: ${list.length} из ${GAL.total} (сортировка: новые сверху)` +
+      (GAL.items.length < GAL.total ? ` <button class="pill" style="margin-left:8px" onclick="galLimit+=180;loadGallery()">Показать ещё (+180)</button>` : '');
     out.className = 'grid';
     out.innerHTML = list.map(x => `
       <div class="card">
@@ -1295,6 +1423,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 scope=qs.get("scope", ["recent"])[0],
                 date_f=qs.get("date", ["Все"])[0],
                 model_f=qs.get("model", ["Все"])[0],
+                limit=int(qs.get("limit", ["180"])[0] or 180),
             ))
         elif parsed.path == "/api/gallery/meta":
             qs = urllib.parse.parse_qs(parsed.query)
@@ -1384,6 +1513,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                     return
                 os.remove(fp)
                 self._send_json(200, {"ok": True})
+            elif parsed.path == "/api/inspect_image":
+                raw = base64.b64decode(body.get("b64", "") or "")
+                self._send_json(200, extract_png_meta_bytes(raw))
             else:
                 self.send_response(404)
                 self.end_headers()
